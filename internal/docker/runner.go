@@ -198,21 +198,23 @@ func (r *Runner) RunAnalysis(ctx context.Context, id string, req models.ApiAnaly
 	select {
 	case result := <-waitResult.Result:
 		if result.StatusCode != 0 {
-			span.SetStatus(codes.Error, "sitespeed container failed")
 			logs := r.getContainerLogs(ctx, containerID)
+			cause := fmt.Errorf("sitespeed container exited with code %d", result.StatusCode)
+			observability.FailSpan(span, cause, logs)
 			removeContainer()
-			return "", fmt.Errorf("sitespeed container exited with code %d: %s", result.StatusCode, logs)
+			return "", fmt.Errorf("%w%s%s", cause, observability.LogsMarker, logs)
 		}
 	case err := <-waitResult.Error:
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "error waiting for container")
+		logs := r.getContainerLogs(ctx, containerID)
+		cause := fmt.Errorf("error waiting for container: %w", err)
+		observability.FailSpan(span, cause, logs)
 		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer stopCancel()
-		if _, err := r.client.ContainerStop(stopCtx, containerID, client.ContainerStopOptions{}); err != nil {
-			observability.Errorf(ctx, "Failed to stop container %s: %v", containerID, err)
+		if _, stopErr := r.client.ContainerStop(stopCtx, containerID, client.ContainerStopOptions{}); stopErr != nil {
+			observability.Errorf(ctx, "Failed to stop container %s: %v", containerID, stopErr)
 		}
 		removeContainer()
-		return "", fmt.Errorf("error waiting for container: %w", err)
+		return "", fmt.Errorf("%w%s%s", cause, observability.LogsMarker, logs)
 	}
 
 	// Copy results from the stopped container

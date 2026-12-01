@@ -93,9 +93,8 @@ func (h *Handler) HandleAnalyze(w http.ResponseWriter, r *http.Request) {
 
 	resultDir, err := h.runner.RunAnalysis(ctx, id, req)
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "sitespeed analysis failed")
-		observability.Errorf(ctx, "Sitespeed failed: %v", err)
+		observability.FailSpan(span, err, "")
+		observability.LogFailure(ctx, err)
 		renderError(w, "Failed to run sitespeed analysis", awsString(err.Error()), http.StatusInternalServerError)
 		return
 	}

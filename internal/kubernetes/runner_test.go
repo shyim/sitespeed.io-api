@@ -142,6 +142,7 @@ func TestPodReady(t *testing.T) {
 		pod       *corev1.Pod
 		wantReady bool
 		wantErr   bool
+		wantText  string
 	}{
 		{
 			name: "init running, not ready yet",
@@ -173,9 +174,34 @@ func TestPodReady(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "init container oom",
+			pod: &corev1.Pod{Status: corev1.PodStatus{
+				InitContainerStatuses: []corev1.ContainerStatus{{
+					Name: "sitespeed",
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 137,
+						Reason:   "OOMKilled",
+						Message:  "Container exceeded memory limit",
+					}},
+				}},
+			}},
+			wantErr:  true,
+			wantText: "sitespeed init container failed with exit code 137 (OOMKilled): Container exceeded memory limit",
+		},
+		{
 			name:    "pod failed phase",
 			pod:     &corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodFailed}},
 			wantErr: true,
+		},
+		{
+			name: "pod evicted for memory",
+			pod: &corev1.Pod{Status: corev1.PodStatus{
+				Phase:   corev1.PodFailed,
+				Reason:  "Evicted",
+				Message: "The node was low on resource: memory.",
+			}},
+			wantErr:  true,
+			wantText: "sitespeed pod failed (Evicted): The node was low on resource: memory.",
 		},
 	}
 
@@ -187,6 +213,9 @@ func TestPodReady(t *testing.T) {
 			}
 			if ready != tt.wantReady {
 				t.Errorf("podReady() ready = %v, want %v", ready, tt.wantReady)
+			}
+			if tt.wantText != "" && (err == nil || err.Error() != tt.wantText) {
+				t.Errorf("podReady() err = %v, want %q", err, tt.wantText)
 			}
 		})
 	}
