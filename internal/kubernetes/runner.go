@@ -285,11 +285,10 @@ func (r *Runner) RunAnalysis(ctx context.Context, id string, req models.ApiAnaly
 	defer cancel()
 
 	if err := r.waitForInitContainer(timeoutCtx, podName); err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "error waiting for pod")
 		logs := r.getPodLogs(ctx, podName)
+		observability.FailSpan(span, err, logs)
 		deletePod()
-		return "", fmt.Errorf("error waiting for pod: %w\nLogs: %s", err, logs)
+		return "", fmt.Errorf("%w%s%s", err, observability.LogsMarker, logs)
 	}
 
 	// Copy results from pod
@@ -391,13 +390,13 @@ func podReady(pod *corev1.Pod) (bool, error) {
 		if cs.Name != "sitespeed" {
 			continue
 		}
-		if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
-			return false, fmt.Errorf("sitespeed init container failed with exit code %d", cs.State.Terminated.ExitCode)
+		if term := cs.State.Terminated; term != nil && term.ExitCode != 0 {
+			return false, initContainerFailure(term)
 		}
 	}
 
 	if pod.Status.Phase == corev1.PodFailed {
-		return false, fmt.Errorf("pod failed")
+		return false, podFailedError(pod)
 	}
 
 	for _, cs := range pod.Status.ContainerStatuses {
@@ -406,6 +405,42 @@ func podReady(pod *corev1.Pod) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+func initContainerFailure(term *corev1.ContainerStateTerminated) error {
+	msg := fmt.Sprintf("sitespeed init container failed with exit code %d", term.ExitCode)
+	if reason := strings.TrimSpace(term.Reason); reason != "" {
+		msg += " (" + reason + ")"
+	}
+	if detail := oneLine(term.Message, 300); detail != "" {
+		msg += ": " + detail
+	}
+	return errors.New(msg)
+}
+
+func podFailedError(pod *corev1.Pod) error {
+	msg := "sitespeed pod failed"
+	if reason := strings.TrimSpace(pod.Status.Reason); reason != "" {
+		msg += " (" + reason + ")"
+	}
+	if detail := oneLine(pod.Status.Message, 300); detail != "" {
+		msg += ": " + detail
+	}
+	return errors.New(msg)
+}
+
+func oneLine(text string, limit int) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	if i := strings.IndexAny(text, "\r\n"); i >= 0 {
+		text = strings.TrimSpace(text[:i])
+	}
+	if limit > 0 && len(text) > limit {
+		text = text[:limit]
+	}
+	return text
 }
 
 // waitForInitContainer blocks until the analysis pod is ready to copy results
