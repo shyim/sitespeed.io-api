@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::env;
 use std::time::Duration;
 
 use axum::extract::{Path, Request, State};
@@ -14,10 +13,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
+pub use crate::config::AuthConfig;
 use crate::handler::{AppState, bearer_token};
-
-pub const RESULT_AUTH_SECRET_ENV: &str = "RESULT_AUTH_SECRET";
-pub const RESULT_AUTH_TTL_ENV: &str = "RESULT_AUTH_TTL";
 
 const RESULT_AUTH_COOKIE_NAME: &str = "sitespeed_result_auth";
 const RESULT_AUTH_SIG_PARAM: &str = "sig";
@@ -28,33 +25,6 @@ const RESULT_AUTH_EXP_PARAM: &str = "expires";
 const DEFAULT_RESULT_AUTH_COOKIE_TTL: Duration = Duration::from_secs(3600);
 
 type HmacSha256 = Hmac<Sha256>;
-
-#[derive(Debug, Clone, Default)]
-pub struct AuthConfig {
-    pub auth_token: Option<String>,
-    pub result_auth_secret: Option<String>,
-    pub result_auth_ttl: Option<Duration>,
-}
-
-impl AuthConfig {
-    pub fn from_env() -> Self {
-        let auth_token = env::var("AUTH_TOKEN").ok().filter(|v| !v.is_empty());
-        let result_auth_secret = env::var(RESULT_AUTH_SECRET_ENV)
-            .ok()
-            .filter(|v| !v.is_empty());
-        let result_auth_ttl = env::var(RESULT_AUTH_TTL_ENV)
-            .ok()
-            .filter(|v| !v.is_empty())
-            .and_then(|v| humantime::parse_duration(&v).ok())
-            .filter(|d| !d.is_zero());
-
-        Self {
-            auth_token,
-            result_auth_secret,
-            result_auth_ttl,
-        }
-    }
-}
 
 /// Returns the URL-safe unpadded base64 HMAC-SHA256 signature that authorises
 /// access to the report and screenshot of `id`.

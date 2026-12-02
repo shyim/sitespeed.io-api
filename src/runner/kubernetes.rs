@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::env;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -24,12 +23,13 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+use crate::config::RunnerConfig;
+pub use crate::config::parse_node_selector;
 use crate::models::ApiAnalyzeRequest;
 use crate::observability::{self, LOGS_MARKER};
 use crate::runner::{
     CONTAINER_OUTPUT_DIR, LABEL_APP, LABEL_ID, Runner, build_sitespeed_args,
-    cleanup_stale_result_dirs_in, configured_image, configured_result_base_dir, extract_tar_bytes,
-    parse_analysis_timeout, parse_max_concurrent,
+    cleanup_stale_result_dirs_in, extract_tar_bytes,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -138,40 +138,22 @@ pub struct KubernetesRunner {
 }
 
 impl KubernetesRunner {
-    pub async fn new() -> Result<Self> {
+    pub async fn new(cfg: &RunnerConfig) -> Result<Self> {
         let config = Config::infer()
             .await
             .context("failed to create kubernetes config")?;
         let client = Client::try_from(config).context("failed to create kubernetes client")?;
 
-        let image = configured_image();
-
-        let namespace = env::var("K8S_NAMESPACE")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .or_else(|| {
-                fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| "default".to_string());
-
-        let result_base_dir = configured_result_base_dir();
-        let timeout = parse_analysis_timeout();
-        let max_concurrent = parse_max_concurrent();
-        let node_selector = parse_node_selector(&env::var("K8S_NODE_SELECTOR").unwrap_or_default());
-
-        fs::create_dir_all(&result_base_dir).context("failed to create result base dir")?;
+        fs::create_dir_all(&cfg.result_base_dir).context("failed to create result base dir")?;
 
         Ok(Self {
             client,
-            image,
-            namespace,
-            result_base_dir,
-            timeout,
-            semaphore: Arc::new(Semaphore::new(max_concurrent)),
-            node_selector,
+            image: cfg.image.clone(),
+            namespace: cfg.k8s_namespace.clone(),
+            result_base_dir: cfg.result_base_dir.clone(),
+            timeout: cfg.timeout,
+            semaphore: Arc::new(Semaphore::new(cfg.max_concurrent)),
+            node_selector: cfg.k8s_node_selector.clone(),
             timing: PodLifecycleTiming::default(),
         })
     }
@@ -546,34 +528,6 @@ impl Runner for KubernetesRunner {
 
     async fn close(&self) -> Result<()> {
         Ok(())
-    }
-}
-
-/// Parses a comma-separated list of `key=value` pairs into a node selector map.
-/// Returns `None` if the input is empty or contains no valid pairs.
-pub fn parse_node_selector(raw: &str) -> Option<BTreeMap<String, String>> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-
-    let mut selector = BTreeMap::new();
-    for pair in raw.split(',') {
-        let Some((key, value)) = pair.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.trim();
-        if key.is_empty() {
-            continue;
-        }
-        selector.insert(key.to_string(), value.to_string());
-    }
-
-    if selector.is_empty() {
-        None
-    } else {
-        Some(selector)
     }
 }
 

@@ -1,11 +1,10 @@
-use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Result;
 use sitespeed_api::cleanup;
+use sitespeed_api::config::{AppConfig, RunnerType};
 use sitespeed_api::handler::AppState;
-use sitespeed_api::handler::result_auth::AuthConfig;
 use sitespeed_api::observability;
 use sitespeed_api::runner::Runner;
 use sitespeed_api::runner::docker::DockerRunner;
@@ -14,7 +13,9 @@ use sitespeed_api::storage::StorageService;
 
 #[tokio::main]
 async fn main() {
-    let mut obs_guard = match observability::setup() {
+    let cfg = AppConfig::from_env();
+
+    let mut obs_guard = match observability::setup(&cfg.observability) {
         Ok(guard) => guard,
         Err(err) => {
             eprintln!("Failed to initialize OpenTelemetry: {err}");
@@ -22,7 +23,7 @@ async fn main() {
         }
     };
 
-    let storage = match StorageService::new().await {
+    let storage = match StorageService::new(&cfg.storage).await {
         Ok(s) => Arc::new(s),
         Err(err) => {
             tracing::error!(error = %err, "Failed to initialize storage service");
@@ -31,7 +32,7 @@ async fn main() {
         }
     };
 
-    let runner = match create_runner().await {
+    let runner = match create_runner(&cfg).await {
         Ok(r) => r,
         Err(err) => {
             tracing::error!(error = %err, "Failed to initialize runner");
@@ -42,15 +43,10 @@ async fn main() {
 
     let _cleanup_handle = cleanup::start(runner.clone());
 
-    let auth = AuthConfig::from_env();
-    let state = AppState::new(storage, runner.clone(), auth);
+    let state = AppState::new(storage, runner.clone(), cfg.auth);
     let app = sitespeed_api::build_app(state);
 
-    let port: u16 = env::var("PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8080);
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
 
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
@@ -62,7 +58,7 @@ async fn main() {
         }
     };
 
-    tracing::info!(port = port, "Server starting");
+    tracing::info!(port = cfg.port, "Server starting");
 
     let serve_result = axum::serve(
         listener,
@@ -81,16 +77,16 @@ async fn main() {
     }
 }
 
-async fn create_runner() -> Result<Arc<dyn Runner>> {
-    match env::var("RUNNER_TYPE").unwrap_or_default().as_str() {
-        "kubernetes" => {
+async fn create_runner(cfg: &AppConfig) -> Result<Arc<dyn Runner>> {
+    match cfg.runner_type {
+        RunnerType::Kubernetes => {
             tracing::info!("Using Kubernetes runner");
-            let r = KubernetesRunner::new().await?;
+            let r = KubernetesRunner::new(&cfg.runner).await?;
             Ok(Arc::new(r))
         }
-        _ => {
+        RunnerType::Docker => {
             tracing::info!("Using Docker runner");
-            let r = DockerRunner::new().await?;
+            let r = DockerRunner::new(&cfg.runner).await?;
             r.ensure_image().await?;
             Ok(Arc::new(r))
         }

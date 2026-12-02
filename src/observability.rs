@@ -1,4 +1,3 @@
-use std::env;
 use std::io::{self, Write};
 use std::sync::Arc;
 
@@ -22,7 +21,7 @@ use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 
-pub const SERVICE_NAME: &str = "sitespeed-api";
+use crate::config::ObservabilityConfig;
 
 /// Separates an analysis failure cause from the pod or container log tail appended
 /// to the returned error.
@@ -52,22 +51,6 @@ impl Drop for ObservabilityGuard {
     }
 }
 
-pub fn configured_service_name() -> String {
-    env::var("OTEL_SERVICE_NAME")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| SERVICE_NAME.to_string())
-}
-
-pub fn tracing_configured() -> bool {
-    [
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-    ]
-    .iter()
-    .any(|k| env::var(k).ok().is_some_and(|v| !v.is_empty()))
-}
-
 pub fn datadog_status(level: &Level) -> &'static str {
     match *level {
         Level::TRACE | Level::DEBUG => "debug",
@@ -77,8 +60,8 @@ pub fn datadog_status(level: &Level) -> &'static str {
     }
 }
 
-pub fn setup() -> Result<ObservabilityGuard> {
-    let service = configured_service_name();
+pub fn setup(cfg: &ObservabilityConfig) -> Result<ObservabilityGuard> {
+    let service = cfg.service_name.clone();
 
     global::set_text_map_propagator(TextMapCompositePropagator::new(vec![
         Box::new(TraceContextPropagator::new()),
@@ -94,11 +77,11 @@ pub fn setup() -> Result<ObservabilityGuard> {
     let dd_layer = DatadogJsonLayer::new(
         io::stderr,
         service.clone(),
-        env::var("DD_ENV").ok().filter(|v| !v.is_empty()),
-        env::var("DD_VERSION").ok().filter(|v| !v.is_empty()),
+        cfg.dd_env.clone(),
+        cfg.dd_version.clone(),
     );
 
-    if !tracing_configured() {
+    if !cfg.tracing_enabled {
         let _ = tracing_subscriber::registry()
             .with(env_filter)
             .with(dd_layer)

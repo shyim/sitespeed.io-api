@@ -7,7 +7,7 @@ use sitespeed_api::storage::StorageService;
 
 async fn setup_service() -> StorageService {
     let cfg = common::start_s3_mock().await;
-    StorageService::new_with_config(cfg).await.unwrap()
+    StorageService::new(&cfg).await.unwrap()
 }
 
 #[tokio::test]

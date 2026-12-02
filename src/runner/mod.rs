@@ -1,7 +1,6 @@
 pub mod docker;
 pub mod kubernetes;
 
-use std::env;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -46,43 +45,6 @@ pub fn build_sitespeed_args(req: &ApiAnalyzeRequest) -> Vec<String> {
     }
     args.extend(req.urls.iter().cloned());
     args
-}
-
-pub fn parse_analysis_timeout() -> Duration {
-    let raw = env::var("ANALYSIS_TIMEOUT")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var("DOCKER_TIMEOUT").ok().filter(|v| !v.is_empty()));
-
-    if let Some(v) = raw
-        && let Ok(d) = humantime::parse_duration(&v)
-    {
-        return d;
-    }
-    Duration::from_secs(300)
-}
-
-pub fn parse_max_concurrent() -> usize {
-    env::var("MAX_CONCURRENT_ANALYSES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(5)
-}
-
-pub fn configured_image() -> String {
-    env::var("SITESPEED_IMAGE")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "sitespeedio/sitespeed.io:latest".to_string())
-}
-
-pub fn configured_result_base_dir() -> PathBuf {
-    env::var("RESULT_BASE_DIR")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/sitespeed-results"))
 }
 
 pub fn cleanup_stale_result_dirs_in(base_dir: &Path, max_age_minutes: u64) {

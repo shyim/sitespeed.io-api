@@ -1,9 +1,12 @@
 use std::env;
 use std::fs;
+use std::time::Duration;
 
+use sitespeed_api::config::RunnerConfig;
 use sitespeed_api::models::{ApiAnalyzeRequest, BrowserTime, PageXray};
 use sitespeed_api::runner::Runner;
 use sitespeed_api::runner::docker::DockerRunner;
+use tempfile::TempDir;
 
 #[tokio::test]
 async fn test_run_analysis_google() {
@@ -15,7 +18,15 @@ async fn test_run_analysis_google() {
         return;
     }
 
-    let runner = DockerRunner::new().await.expect("create docker runner");
+    let tmp_dir = TempDir::new().expect("create temp result dir");
+    let cfg = RunnerConfig {
+        result_base_dir: tmp_dir.path().to_path_buf(),
+        timeout: Duration::from_secs(300),
+        max_concurrent: 1,
+        ..RunnerConfig::default()
+    };
+
+    let runner = DockerRunner::new(&cfg).await.expect("create docker runner");
     runner.ensure_image().await.expect("ensure sitespeed image");
 
     let result_dir = runner

@@ -229,7 +229,7 @@ pub struct TestServer {
 
 pub async fn setup_test_server(runner: MockRunner, auth: AuthConfig) -> TestServer {
     let cfg = start_s3_mock().await;
-    let storage = Arc::new(StorageService::new_with_config(cfg).await.unwrap());
+    let storage = Arc::new(StorageService::new(&cfg).await.unwrap());
     let cache_dir = TempDir::new().unwrap();
     let state = AppState::new(storage.clone(), Arc::new(runner), auth)
         .with_cache_dir(cache_dir.path().to_path_buf());

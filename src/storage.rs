@@ -1,4 +1,3 @@
-use std::env;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -10,34 +9,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use tokio::io::AsyncWriteExt;
 
-#[derive(Debug, Clone)]
-pub struct StorageConfig {
-    pub service_url: String,
-    pub access_key: String,
-    pub secret_key: String,
-    pub bucket_name: String,
-    pub disable_payload_signing: bool,
-}
-
-impl StorageConfig {
-    pub fn from_env() -> Self {
-        let bucket_name = env::var("S3_BUCKET_NAME")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "sitespeed-results".to_string());
-        let disable_payload_signing = env::var("S3_DISABLE_PAYLOAD_SIGNING")
-            .map(|v| v != "false")
-            .unwrap_or(true);
-
-        Self {
-            service_url: env::var("S3_SERVICE_URL").unwrap_or_default(),
-            access_key: env::var("S3_ACCESS_KEY").unwrap_or_default(),
-            secret_key: env::var("S3_SECRET_KEY").unwrap_or_default(),
-            bucket_name,
-            disable_payload_signing,
-        }
-    }
-}
+pub use crate::config::StorageConfig;
 
 pub struct StoredFile {
     pub data: Bytes,
@@ -55,14 +27,10 @@ pub struct StorageService {
 }
 
 impl StorageService {
-    pub async fn new() -> Result<Self> {
-        Self::new_with_config(StorageConfig::from_env()).await
-    }
-
-    pub async fn new_with_config(cfg: StorageConfig) -> Result<Self> {
+    pub async fn new(cfg: &StorageConfig) -> Result<Self> {
         let credentials = Credentials::new(
-            cfg.access_key,
-            cfg.secret_key,
+            cfg.access_key.clone(),
+            cfg.secret_key.clone(),
             None,
             None,
             "sitespeed-static",
@@ -83,14 +51,14 @@ impl StorageService {
                 aws_sdk_s3::config::ResponseChecksumValidation::WhenRequired,
             );
         if !cfg.service_url.is_empty() {
-            s3_builder = s3_builder.endpoint_url(cfg.service_url);
+            s3_builder = s3_builder.endpoint_url(cfg.service_url.clone());
         }
 
         let client = Client::from_conf(s3_builder.build());
 
         Ok(Self {
             client,
-            bucket_name: cfg.bucket_name,
+            bucket_name: cfg.bucket_name.clone(),
             disable_payload_signing: cfg.disable_payload_signing,
         })
     }

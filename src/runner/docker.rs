@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::env;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -22,12 +21,12 @@ use futures_util::TryStreamExt;
 use tokio::sync::Semaphore;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+use crate::config::RunnerConfig;
 use crate::models::ApiAnalyzeRequest;
 use crate::observability::{self, LOGS_MARKER};
 use crate::runner::{
     CONTAINER_OUTPUT_DIR, LABEL_APP, LABEL_ID, Runner, build_sitespeed_args,
-    cleanup_stale_result_dirs_in, configured_image, configured_result_base_dir, extract_tar_bytes,
-    parse_analysis_timeout, parse_max_concurrent,
+    cleanup_stale_result_dirs_in, extract_tar_bytes,
 };
 
 pub struct DockerRunner {
@@ -40,7 +39,7 @@ pub struct DockerRunner {
 }
 
 impl DockerRunner {
-    pub async fn new() -> Result<Self> {
+    pub async fn new(cfg: &RunnerConfig) -> Result<Self> {
         let client = Docker::connect_with_defaults().context("failed to create docker client")?;
 
         tokio::time::timeout(Duration::from_secs(5), client.ping())
@@ -48,21 +47,15 @@ impl DockerRunner {
             .context("timed out pinging docker daemon")?
             .context("failed to ping docker daemon")?;
 
-        let image = configured_image();
-        let result_base_dir = configured_result_base_dir();
-        let timeout = parse_analysis_timeout();
-        let max_concurrent = parse_max_concurrent();
-        let network_name = env::var("DOCKER_NETWORK").unwrap_or_default();
-
-        fs::create_dir_all(&result_base_dir).context("failed to create result base dir")?;
+        fs::create_dir_all(&cfg.result_base_dir).context("failed to create result base dir")?;
 
         Ok(Self {
             client,
-            image,
-            result_base_dir,
-            timeout,
-            network_name,
-            semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            image: cfg.image.clone(),
+            result_base_dir: cfg.result_base_dir.clone(),
+            timeout: cfg.timeout,
+            network_name: cfg.docker_network.clone(),
+            semaphore: Arc::new(Semaphore::new(cfg.max_concurrent)),
         })
     }
 
