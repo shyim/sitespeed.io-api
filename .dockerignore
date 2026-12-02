@@ -3,7 +3,7 @@
 Dockerfile
 compose.yml
 README.md
-vendor/
+target/
 sitespeed-service
 sitespeed-cache/
 .vscode/

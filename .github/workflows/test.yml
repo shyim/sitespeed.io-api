@@ -13,17 +13,21 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Set up Go
-        uses: actions/setup-go@v6
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: go.mod
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: go build ./...
+        run: cargo build --all-targets
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Test
-        uses: robherley/go-test-action@v0
-        with:
-          testArguments: -count=1 -timeout 10m ./...
+        run: cargo test -- --nocapture
         env:
           INTEGRATION_DOCKER: "1"

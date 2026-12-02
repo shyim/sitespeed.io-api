@@ -1,6 +1,6 @@
 # sitespeed.io API
 
-A Go REST API that wraps [sitespeed.io](https://www.sitespeed.io/) to run web performance analyses via HTTP. Results are stored in S3-compatible storage and can be retrieved on demand.
+A Rust REST API that wraps [sitespeed.io](https://www.sitespeed.io/) to run web performance analyses via HTTP. Results are stored in S3-compatible storage and can be retrieved on demand.
 
 ## Features
 
@@ -181,14 +181,13 @@ This starts the API on port 8080 with MinIO as the S3 backend. The Docker socket
 ## Testing
 
 ```bash
-go test ./...                        # unit + handler + storage tests, no Docker needed
-INTEGRATION_DOCKER=1 go test ./...  # additionally runs the real sitespeed.io container test
+cargo test                         # unit + handler + storage tests, no Docker needed
+INTEGRATION_DOCKER=1 cargo test    # additionally runs the real sitespeed.io container test
 ```
 
-Storage and handler tests run against an in-process, in-memory S3 server
-([`grafana/s3-mock`](https://github.com/grafana/s3-mock)), so they need no
-container runtime, no image pull and no network. Only the `internal/docker`
-runner test needs a real container.
+Storage and handler tests run against an in-process, in-memory S3 mock server,
+so they need no container runtime, no image pull and no network. Only the Docker
+runner integration test needs a real container.
 
 ## Deployment
 
