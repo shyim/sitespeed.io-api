@@ -2,7 +2,6 @@ package kubernetes
 
 import (
 	"archive/tar"
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -52,14 +51,15 @@ type podAPI interface {
 }
 
 type Runner struct {
-	clientset     *kubernetes.Clientset
-	restConfig    *rest.Config
-	image         string
-	namespace     string
-	resultBaseDir string
-	timeout       time.Duration
-	maxConcurrent chan struct{}
-	nodeSelector  map[string]string
+	clientset	*kubernetes.Clientset
+	restConfig	*rest.Config
+	image		string
+	namespace	string
+	resultBaseDir	string
+	maxResultArchiveBytes	int64
+	timeout		time.Duration
+	maxConcurrent	chan struct{}
+	nodeSelector	map[string]string
 }
 
 func NewRunner() (*Runner, error) {
@@ -94,6 +94,14 @@ func NewRunner() (*Runner, error) {
 	}
 
 	baseDir := cmp.Or(os.Getenv("RESULT_BASE_DIR"), "/tmp/sitespeed-results")
+	maxResultArchiveBytes := int64(defaultMaxResultArchiveBytes)
+	if v := os.Getenv("K8S_MAX_RESULT_ARCHIVE_BYTES"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n <= 0 {
+			return nil, errors.New("K8S_MAX_RESULT_ARCHIVE_BYTES must be a positive integer")
+		}
+		maxResultArchiveBytes = n
+	}
 
 	timeout := 300 * time.Second
 	if v := cmp.Or(os.Getenv("ANALYSIS_TIMEOUT"), os.Getenv("DOCKER_TIMEOUT")); v != "" {
@@ -109,15 +117,16 @@ func NewRunner() (*Runner, error) {
 		}
 	}
 
-	r := &Runner{
-		clientset:     clientset,
-		restConfig:    config,
-		image:         img,
-		namespace:     namespace,
-		resultBaseDir: baseDir,
-		timeout:       timeout,
-		maxConcurrent: make(chan struct{}, maxConcurrent),
-		nodeSelector:  parseNodeSelector(os.Getenv("K8S_NODE_SELECTOR")),
+	r		:= &Runner{
+		clientset:	clientset,
+		restConfig:	config,
+		image:		img,
+		namespace:	namespace,
+		resultBaseDir:	baseDir,
+		maxResultArchiveBytes: maxResultArchiveBytes,
+		timeout:	timeout,
+		maxConcurrent:	make(chan struct{}, maxConcurrent),
+		nodeSelector:	parseNodeSelector(os.Getenv("K8S_NODE_SELECTOR")),
 	}
 
 	if err := os.MkdirAll(baseDir, 0755); err != nil {
@@ -541,17 +550,10 @@ func (r *Runner) copyFromPod(ctx context.Context, podName, containerName, srcPat
 		return fmt.Errorf("failed to create executor: %w", err)
 	}
 
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-
-	if err := exec.StreamWithContext(ctx, remotecommand.StreamOptions{
-		Stdout: &stdout,
-		Stderr: &stderr,
-	}); err != nil {
-		return fmt.Errorf("exec failed: %w (stderr: %s)", err, stderr.String())
-	}
-
-	return extractTar(&stdout, destDir)
+	return streamResultArchive(ctx, r.resultBaseDir, destDir, r.maxResultArchiveBytes,
+		func(ctx context.Context, stdout, stderr io.Writer) error {
+			return exec.StreamWithContext(ctx, remotecommand.StreamOptions{Stdout: stdout, Stderr: stderr})
+		})
 }
 
 func extractTar(reader io.Reader, destDir string) error {
