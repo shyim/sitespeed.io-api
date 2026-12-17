@@ -158,10 +158,10 @@ Logs are emitted as JSON to `stderr` with Datadog-friendly top-level fields such
 |----------|-------------|---------|
 | `KUBECONFIG` | Path to kubeconfig | `~/.kube/config` |
 | `K8S_NAMESPACE` | Namespace for pods | `default` |
+| `K8S_NODE_SELECTOR` | Node selector for analysis pods, as comma-separated `key=value` pairs (e.g. `disktype=ssd,pool=ci`) | _(none)_ |
 | `K8S_MAX_RESULT_ARCHIVE_BYTES` | Maximum raw tar bytes per Kubernetes result transfer; positive integer | `268435456` (256 MiB) |
 
 Kubernetes result archives are temporarily spooled under `RESULT_BASE_DIR` before extraction. Use disk-backed storage (not a memory-backed `emptyDir`), with room for both the extracted reports and up to `MAX_CONCURRENT_ANALYSES` in-flight archives (five by default).
-| `K8S_NODE_SELECTOR` | Node selector for analysis pods, as comma-separated `key=value` pairs (e.g. `disktype=ssd,pool=ci`) | _(none)_ |
 
 ### S3 Storage
 
