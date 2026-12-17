@@ -8,23 +8,38 @@ import (
 	"github.com/shyim/sitespeed-api/internal/runner"
 )
 
-func Start(r runner.Runner) {
-	slog.Info("Cleanup scheduled", "interval", 5*time.Minute)
+const (
+	cleanupInterval = 5 * time.Minute
+	orphanTimeout   = 30 * time.Second
+)
 
-	ctx := context.Background()
-	run := func() {
-		if err := r.CleanupOrphaned(ctx); err != nil {
-			slog.Error("Orphaned cleanup failed", "error", err)
-		}
-		r.CleanupStaleResultDirs(10)
-	}
+// Start runs maintenance in the background so runner I/O cannot delay API startup.
+func Start(ctx context.Context, r runner.Runner) {
+	slog.Info("Cleanup scheduled", "interval", cleanupInterval)
 
-	run()
-
-	ticker := time.NewTicker(5 * time.Minute)
 	go func() {
-		for range ticker.C {
-			run()
+		ticker := time.NewTicker(cleanupInterval)
+		defer ticker.Stop()
+
+		for ctx.Err() == nil {
+			run(ctx, r)
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
 		}
 	}()
+}
+
+func run(ctx context.Context, r runner.Runner) {
+	orphanCtx, cancel := context.WithTimeout(ctx, orphanTimeout)
+	err := r.CleanupOrphaned(orphanCtx)
+	cancel()
+	if err != nil && ctx.Err() == nil {
+		slog.Error("Orphaned cleanup failed", "error", err)
+	}
+	if ctx.Err() == nil {
+		r.CleanupStaleResultDirs(10)
+	}
 }
