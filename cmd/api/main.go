@@ -55,7 +55,7 @@ func main() {
 	h := handler.NewHandler(storageService, r)
 
 	// Start background cleanup
-	cleanup.Start(r)
+	cleanup.Start(ctx, r)
 
 	mux := http.NewServeMux()
 
