@@ -2,6 +2,7 @@ package handler
 
 import (
 	"archive/zip"
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/shyim/sitespeed-api/internal/models"
 	"github.com/shyim/sitespeed-api/internal/observability"
@@ -22,11 +24,32 @@ import (
 	"github.com/shyim/sitespeed-api/internal/utils"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type Handler struct {
 	storage *storage.Service
 	runner  runner.Runner
+
+	// flights coalesces concurrent POST /api/result/{id} calls. The key is the
+	// analysis id.
+	flights sync.Map
+
+	// onAnalysisJoin, when set, is called after a duplicate request attaches
+	// to an in-flight analysis and before it waits for the result. Tests use
+	// it as a barrier. Production leaves it nil.
+	onAnalysisJoin func(id string)
+}
+
+// analysisFlight is one in-flight analysis. Duplicate requests with the same
+// id and the same URLs and headers wait on done and replay the response
+// instead of starting a second run.
+type analysisFlight struct {
+	req    models.ApiAnalyzeRequest
+	done   chan struct{}
+	status int
+	header http.Header
+	body   []byte
 }
 
 func NewHandler(storage *storage.Service, r runner.Runner) *Handler {
@@ -56,6 +79,7 @@ func (h *Handler) HandleAnalyze(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	ctx, span := observability.Tracer("handler").Start(r.Context(), "handler.HandleAnalyze")
 	defer span.End()
+	r = r.WithContext(ctx)
 
 	span.SetAttributes(attribute.String("analysis.id", id))
 
@@ -89,10 +113,85 @@ func (h *Handler) HandleAnalyze(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	h.coalesceAnalyze(w, r, id, req)
+}
+
+// coalesceAnalyze runs one analysis per id. A second request with the same
+// URLs and headers waits for that run and receives its response, so shopmon
+// retries and overlapping jobs succeed without starting another pod. A
+// different request is rejected with 409 and does not cancel the run.
+func (h *Handler) coalesceAnalyze(w http.ResponseWriter, r *http.Request, id string, req models.ApiAnalyzeRequest) {
+	for {
+		flight := &analysisFlight{done: make(chan struct{}), req: req}
+		actual, loaded := h.flights.LoadOrStore(id, flight)
+		if !loaded {
+			h.leadAnalysis(w, r, id, flight, req)
+			return
+		}
+
+		existing := actual.(*analysisFlight)
+		select {
+		case <-existing.done:
+			// The run finished between the duplicate arriving and attaching.
+			// Drop the completed flight and start a fresh one.
+			h.flights.CompareAndDelete(id, existing)
+			continue
+		default:
+		}
+
+		if !sameAnalyzeRequest(existing.req, req) {
+			span := trace.SpanFromContext(r.Context())
+			span.SetStatus(codes.Error, "analysis already in progress")
+			renderError(w, "An analysis for this id is already running", nil, http.StatusConflict)
+			return
+		}
+
+		span := trace.SpanFromContext(r.Context())
+		span.SetAttributes(attribute.Bool("analysis.coalesced", true))
+		observability.Printf(r.Context(), "Joining in-flight sitespeed analysis for %s", id)
+		if h.onAnalysisJoin != nil {
+			h.onAnalysisJoin(id)
+		}
+
+		select {
+		case <-r.Context().Done():
+			return
+		case <-existing.done:
+			if existing.status >= 400 {
+				span.SetStatus(codes.Error, http.StatusText(existing.status))
+			}
+			writeCaptured(w, existing.status, existing.header, existing.body)
+			return
+		}
+	}
+}
+
+func (h *Handler) leadAnalysis(w http.ResponseWriter, r *http.Request, id string, flight *analysisFlight, req models.ApiAnalyzeRequest) {
+	rec := &responseCapture{}
+	defer func() {
+		flight.status, flight.header, flight.body = rec.snapshot()
+		close(flight.done)
+		h.flights.CompareAndDelete(id, flight)
+	}()
+	h.writeAnalyze(rec, r, id, req)
+	status, header, body := rec.snapshot()
+	writeCaptured(w, status, header, body)
+}
+
+func (h *Handler) writeAnalyze(w http.ResponseWriter, r *http.Request, id string, req models.ApiAnalyzeRequest) {
+	ctx := r.Context()
+	span := trace.SpanFromContext(ctx)
+
 	observability.Printf(ctx, "Starting sitespeed analysis for %s with URLs: %v", id, req.URLs)
 
 	resultDir, err := h.runner.RunAnalysis(ctx, id, req)
 	if err != nil {
+		if errors.Is(err, runner.ErrAnalysisInProgress) {
+			span.SetStatus(codes.Error, "analysis already in progress")
+			observability.Printf(ctx, "Analysis %s is already running; leaving it in place", id)
+			renderError(w, "An analysis for this id is already running", nil, http.StatusConflict)
+			return
+		}
 		observability.FailSpan(span, err, "")
 		observability.LogFailure(ctx, err)
 		renderError(w, "Failed to run sitespeed analysis", awsString(err.Error()), http.StatusInternalServerError)
@@ -401,6 +500,76 @@ func (h *Handler) HandleGetScreenshot(w http.ResponseWriter, r *http.Request) {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "failed to stream screenshot")
 	}
+}
+
+func sameAnalyzeRequest(a, b models.ApiAnalyzeRequest) bool {
+	if len(a.URLs) != len(b.URLs) || len(a.Headers) != len(b.Headers) {
+		return false
+	}
+	for i := range a.URLs {
+		if a.URLs[i] != b.URLs[i] {
+			return false
+		}
+	}
+	for key, value := range a.Headers {
+		if b.Headers[key] != value {
+			return false
+		}
+	}
+	return true
+}
+
+// responseCapture records a handler response so a duplicate request can replay
+// it. It implements http.ResponseWriter.
+type responseCapture struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (c *responseCapture) Header() http.Header {
+	if c.header == nil {
+		c.header = make(http.Header)
+	}
+	return c.header
+}
+
+func (c *responseCapture) WriteHeader(status int) {
+	if c.status != 0 {
+		return
+	}
+	c.status = status
+}
+
+func (c *responseCapture) Write(p []byte) (int, error) {
+	if c.status == 0 {
+		c.status = http.StatusOK
+	}
+	return c.body.Write(p)
+}
+
+// snapshot returns the recorded response. A handler that stopped before
+// writing anything becomes a 500 so waiters do not replay an empty 200.
+func (c *responseCapture) snapshot() (status int, header http.Header, body []byte) {
+	if c.status == 0 {
+		header = make(http.Header)
+		header.Set("Content-Type", "application/json")
+		return http.StatusInternalServerError, header, []byte(`{"error":"Failed to run sitespeed analysis"}`)
+	}
+	return c.status, c.Header().Clone(), append([]byte(nil), c.body.Bytes()...)
+}
+
+func writeCaptured(w http.ResponseWriter, status int, header http.Header, body []byte) {
+	for key, values := range header {
+		for _, value := range values {
+			w.Header().Add(key, value)
+		}
+	}
+	if status == 0 {
+		status = http.StatusInternalServerError
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
 }
 
 func renderError(w http.ResponseWriter, msg string, details *string, status int) {

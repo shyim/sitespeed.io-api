@@ -12,6 +12,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+
+	"github.com/shyim/sitespeed-api/internal/runner"
 )
 
 // stubPods is a minimal podAPI for delete/create race tests.
@@ -36,6 +38,10 @@ type stubPods struct {
 	createFailTimes int
 
 	createErr error // non-conflict create error, if set
+
+	// phase and initStatuses are copied onto pods returned by Get.
+	phase        corev1.PodPhase
+	initStatuses []corev1.ContainerStatus
 }
 
 func (s *stubPods) Get(_ context.Context, name string, _ metav1.GetOptions) (*corev1.Pod, error) {
@@ -49,7 +55,18 @@ func (s *stubPods) Get(_ context.Context, name string, _ metav1.GetOptions) (*co
 	if !s.exists {
 		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, name)
 	}
-	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name}}, nil
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status: corev1.PodStatus{
+			Phase:                 s.phase,
+			InitContainerStatuses: s.initStatuses,
+		},
+	}
+	if s.terminating {
+		ts := metav1.Now()
+		pod.DeletionTimestamp = &ts
+	}
+	return pod, nil
 }
 
 func (s *stubPods) Delete(_ context.Context, _ string, _ metav1.DeleteOptions) error {
@@ -279,7 +296,7 @@ func TestCreatePodWithRetry(t *testing.T) {
 
 	t.Run("succeeds immediately when name is free", func(t *testing.T) {
 		pods := &stubPods{}
-		got, err := createPodWithRetry(context.Background(), pods, newPod())
+		got, err := createPodWithRetry(context.Background(), pods, newPod(), nil)
 		if err != nil {
 			t.Fatalf("createPodWithRetry() = %v", err)
 		}
@@ -298,7 +315,7 @@ func TestCreatePodWithRetry(t *testing.T) {
 			afterGetsGone:   2,
 			createFailTimes: 1, // one AlreadyExists after Get reports NotFound
 		}
-		got, err := createPodWithRetry(context.Background(), pods, newPod())
+		got, err := createPodWithRetry(context.Background(), pods, newPod(), nil)
 		if err != nil {
 			t.Fatalf("createPodWithRetry() = %v", err)
 		}
@@ -317,7 +334,7 @@ func TestCreatePodWithRetry(t *testing.T) {
 		pods := &stubPods{
 			createErr: apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "sitespeed-abc", errors.New("denied")),
 		}
-		_, err := createPodWithRetry(context.Background(), pods, newPod())
+		_, err := createPodWithRetry(context.Background(), pods, newPod(), nil)
 		if err == nil {
 			t.Fatal("expected error")
 		}
@@ -343,7 +360,7 @@ func TestEnsurePodRecreated(t *testing.T) {
 			terminating:   true,
 			afterGetsGone: 3,
 		}
-		got, err := ensurePodRecreated(context.Background(), pods, pod)
+		got, err := ensurePodRecreated(context.Background(), pods, pod, nil)
 		if err != nil {
 			t.Fatalf("ensurePodRecreated() = %v", err)
 		}
@@ -363,7 +380,7 @@ func TestEnsurePodRecreated(t *testing.T) {
 
 	t.Run("creates when no prior pod", func(t *testing.T) {
 		pods := &stubPods{}
-		got, err := ensurePodRecreated(context.Background(), pods, pod)
+		got, err := ensurePodRecreated(context.Background(), pods, pod, nil)
 		if err != nil {
 			t.Fatalf("ensurePodRecreated() = %v", err)
 		}
@@ -373,5 +390,201 @@ func TestEnsurePodRecreated(t *testing.T) {
 		if pods.createCalls != 1 {
 			t.Fatalf("createCalls = %d, want 1", pods.createCalls)
 		}
+		if pods.deleteCalls != 0 {
+			t.Fatalf("deleteCalls = %d, want 0", pods.deleteCalls)
+		}
 	})
+}
+
+func runningSitespeedPod() *stubPods {
+	return &stubPods{
+		exists: true,
+		phase:  corev1.PodRunning,
+		initStatuses: []corev1.ContainerStatus{{
+			Name:  "sitespeed",
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}},
+	}
+}
+
+func finishedSitespeedPod() *stubPods {
+	return &stubPods{
+		exists: true,
+		phase:  corev1.PodRunning,
+		initStatuses: []corev1.ContainerStatus{{
+			Name:  "sitespeed",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}},
+		}},
+	}
+}
+
+func TestEnsurePodRecreatedLeavesRunningAnalysis(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "sitespeed-shopmon-prod-environment-1704", Namespace: "default"}}
+
+	t.Run("init container still running", func(t *testing.T) {
+		pods := runningSitespeedPod()
+		_, err := ensurePodRecreated(context.Background(), pods, pod, nil)
+		if !errors.Is(err, runner.ErrAnalysisInProgress) {
+			t.Fatalf("ensurePodRecreated() = %v, want ErrAnalysisInProgress", err)
+		}
+		if pods.deleteCalls != 0 {
+			t.Fatalf("deleted running pod %d times", pods.deleteCalls)
+		}
+		if pods.createCalls != 0 {
+			t.Fatalf("createCalls = %d, want 0", pods.createCalls)
+		}
+		if !pods.exists {
+			t.Fatal("running pod was removed")
+		}
+	})
+
+	t.Run("pod just created, status not populated yet", func(t *testing.T) {
+		pods := &stubPods{exists: true}
+		_, err := ensurePodRecreated(context.Background(), pods, pod, nil)
+		if !errors.Is(err, runner.ErrAnalysisInProgress) {
+			t.Fatalf("ensurePodRecreated() = %v, want ErrAnalysisInProgress", err)
+		}
+		if pods.deleteCalls != 0 {
+			t.Fatalf("deleted just-created pod %d times", pods.deleteCalls)
+		}
+	})
+
+	t.Run("owned pod is kept after sitespeed exits", func(t *testing.T) {
+		pods := finishedSitespeedPod()
+		keep := func(*corev1.Pod) bool { return true }
+		_, err := ensurePodRecreated(context.Background(), pods, pod, keep)
+		if !errors.Is(err, runner.ErrAnalysisInProgress) {
+			t.Fatalf("ensurePodRecreated() = %v, want ErrAnalysisInProgress", err)
+		}
+		if pods.deleteCalls != 0 {
+			t.Fatalf("deleted owned pod while results were still held, deleteCalls = %d", pods.deleteCalls)
+		}
+	})
+
+	t.Run("failed pod is still replaced", func(t *testing.T) {
+		prevInterval := podDeletionPollInterval
+		podDeletionPollInterval = time.Millisecond
+		t.Cleanup(func() { podDeletionPollInterval = prevInterval })
+
+		pods := &stubPods{exists: true, phase: corev1.PodFailed}
+		got, err := ensurePodRecreated(context.Background(), pods, pod, nil)
+		if err != nil {
+			t.Fatalf("ensurePodRecreated() = %v", err)
+		}
+		if got.Name != pod.Name {
+			t.Fatalf("got name %q", got.Name)
+		}
+		if pods.deleteCalls < 1 {
+			t.Fatalf("expected failed pod to be deleted, deleteCalls = %d", pods.deleteCalls)
+		}
+	})
+
+	t.Run("finished unowned pod is replaced", func(t *testing.T) {
+		prevInterval := podDeletionPollInterval
+		podDeletionPollInterval = time.Millisecond
+		t.Cleanup(func() { podDeletionPollInterval = prevInterval })
+
+		pods := finishedSitespeedPod()
+		if _, err := ensurePodRecreated(context.Background(), pods, pod, nil); err != nil {
+			t.Fatalf("ensurePodRecreated() = %v", err)
+		}
+		if pods.deleteCalls < 1 {
+			t.Fatalf("expected finished pod to be deleted, deleteCalls = %d", pods.deleteCalls)
+		}
+	})
+}
+
+func TestCreatePodWithRetryDoesNotDeleteLivePod(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "sitespeed-shopmon-prod-environment-286"}}
+	pods := runningSitespeedPod()
+	_, err := createPodWithRetry(context.Background(), pods, pod, nil)
+	if !errors.Is(err, runner.ErrAnalysisInProgress) {
+		t.Fatalf("createPodWithRetry() = %v, want ErrAnalysisInProgress", err)
+	}
+	if pods.deleteCalls != 0 {
+		t.Fatalf("conflict with a running pod deleted it %d times", pods.deleteCalls)
+	}
+	if pods.createCalls != 1 {
+		t.Fatalf("createCalls = %d, want 1", pods.createCalls)
+	}
+}
+
+func TestCreateAnalysisPodKeepsInFlightCopy(t *testing.T) {
+	const id = "shopmon-prod-environment-164"
+	r := &Runner{}
+	r.inflight.Store(id, struct{}{})
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name:      "sitespeed-" + id,
+		Namespace: "default",
+		Labels:    map[string]string{labelID: id},
+	}}
+	pods := finishedSitespeedPod()
+	_, err := r.createAnalysisPod(context.Background(), pods, pod)
+	if !errors.Is(err, runner.ErrAnalysisInProgress) {
+		t.Fatalf("createAnalysisPod() = %v, want ErrAnalysisInProgress", err)
+	}
+	if pods.deleteCalls != 0 {
+		t.Fatalf("in-flight result copy deleted the pod %d times", pods.deleteCalls)
+	}
+}
+
+func TestConcurrentEnsurePodRecreatedDoesNotDeleteLivePod(t *testing.T) {
+	prevInterval := podDeletionPollInterval
+	prevTimeout := podDeletionTimeout
+	podDeletionPollInterval = time.Millisecond
+	podDeletionTimeout = 200 * time.Millisecond
+	t.Cleanup(func() {
+		podDeletionPollInterval = prevInterval
+		podDeletionTimeout = prevTimeout
+	})
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "sitespeed-shopmon-prod-environment-1704", Namespace: "default"}}
+	pods := &stubPods{}
+
+	const n = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, errs[i] = ensurePodRecreated(context.Background(), pods, pod, nil)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var created, inProgress, other int
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			created++
+		case errors.Is(err, runner.ErrAnalysisInProgress):
+			inProgress++
+		default:
+			other++
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if other != 0 {
+		t.Fatalf("%d calls failed unexpectedly", other)
+	}
+	if created != 1 {
+		t.Fatalf("created %d pods, want 1", created)
+	}
+	if inProgress != n-1 {
+		t.Fatalf("in-progress results = %d, want %d", inProgress, n-1)
+	}
+	if pods.deleteCalls != 0 {
+		t.Fatalf("concurrent create deleted the live pod %d times", pods.deleteCalls)
+	}
+	if !pods.exists {
+		t.Fatal("winning pod is gone")
+	}
+	if pods.createCalls < 1 || pods.createCalls > n {
+		t.Fatalf("createCalls = %d, want between 1 and %d", pods.createCalls, n)
+	}
 }
