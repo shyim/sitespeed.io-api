@@ -49,6 +49,8 @@ Returns `200 OK` when the API process is up.
 - `urls` (required): 1-5 URLs to analyze
 - `headers` (optional): Custom request headers passed to the browser
 
+A second request for an id whose analysis is already running does not cancel that run. The same URLs and headers wait for the in-flight analysis and receive its result. Different URLs or headers get **409 Conflict**, and the running analysis continues. A 409 is also returned when another API process already owns a live analysis pod for that id.
+
 Response:
 
 ```json

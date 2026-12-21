@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/shyim/sitespeed-api/internal/models"
 	"github.com/shyim/sitespeed-api/internal/observability"
+	"github.com/shyim/sitespeed-api/internal/runner"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 )
@@ -51,15 +53,20 @@ type podAPI interface {
 }
 
 type Runner struct {
-	clientset	*kubernetes.Clientset
-	restConfig	*rest.Config
-	image		string
-	namespace	string
-	resultBaseDir	string
-	maxResultArchiveBytes	int64
-	timeout		time.Duration
-	maxConcurrent	chan struct{}
-	nodeSelector	map[string]string
+	clientset             *kubernetes.Clientset
+	restConfig            *rest.Config
+	image                 string
+	namespace             string
+	resultBaseDir         string
+	maxResultArchiveBytes int64
+	timeout               time.Duration
+	maxConcurrent         chan struct{}
+	nodeSelector          map[string]string
+	// inflight is the set of analysis ids whose pod this process is waiting
+	// on or copying results from. A second run for one of these ids must not
+	// delete that pod, including after sitespeed has exited and the results
+	// sidecar is still mounted.
+	inflight sync.Map
 }
 
 func NewRunner() (*Runner, error) {
@@ -117,16 +124,16 @@ func NewRunner() (*Runner, error) {
 		}
 	}
 
-	r		:= &Runner{
-		clientset:	clientset,
-		restConfig:	config,
-		image:		img,
-		namespace:	namespace,
-		resultBaseDir:	baseDir,
+	r := &Runner{
+		clientset:             clientset,
+		restConfig:            config,
+		image:                 img,
+		namespace:             namespace,
+		resultBaseDir:         baseDir,
 		maxResultArchiveBytes: maxResultArchiveBytes,
-		timeout:	timeout,
-		maxConcurrent:	make(chan struct{}, maxConcurrent),
-		nodeSelector:	parseNodeSelector(os.Getenv("K8S_NODE_SELECTOR")),
+		timeout:               timeout,
+		maxConcurrent:         make(chan struct{}, maxConcurrent),
+		nodeSelector:          parseNodeSelector(os.Getenv("K8S_NODE_SELECTOR")),
 	}
 
 	if err := os.MkdirAll(baseDir, 0755); err != nil {
@@ -270,16 +277,22 @@ func (r *Runner) RunAnalysis(ctx context.Context, id string, req models.ApiAnaly
 
 	podsClient := r.clientset.CoreV1().Pods(r.namespace)
 
-	// Clean up any existing pod with the same name, then wait until it is fully
-	// gone before Create. A terminating pod still occupies the name, which
-	// otherwise yields AlreadyExists / "object is being deleted".
-	createdPod, err := ensurePodRecreated(ctx, podsClient, pod)
+	// Replace a finished or failed pod of the same name, but never a live
+	// analysis. A second request for this id used to delete the running pod
+	// and surface as HTTP 500 ("pod was deleted unexpectedly").
+	createdPod, err := r.createAnalysisPod(ctx, podsClient, pod)
 	if err != nil {
 		span.RecordError(err)
+		if errors.Is(err, runner.ErrAnalysisInProgress) {
+			span.SetStatus(codes.Error, "analysis already in progress")
+			return "", err
+		}
 		span.SetStatus(codes.Error, "failed to create pod")
 		return "", fmt.Errorf("failed to create pod: %w", err)
 	}
 	span.SetAttributes(attribute.String("k8s.pod_name", createdPod.Name))
+	r.inflight.Store(id, struct{}{})
+	defer r.inflight.Delete(id)
 
 	deletePod := func() {
 		deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -323,12 +336,43 @@ func (r *Runner) RunAnalysis(ctx context.Context, id string, req models.ApiAnaly
 	return localResultDir, nil
 }
 
-// ensurePodRecreated deletes any existing pod with the same name, waits until
-// it is fully removed, then creates the new pod. Create is retried on
-// AlreadyExists/Conflict in case the name is still reserved while terminating.
-func ensurePodRecreated(ctx context.Context, pods podAPI, pod *corev1.Pod) (*corev1.Pod, error) {
-	if err := pods.Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		observability.Errorf(ctx, "Failed to delete existing pod %s: %v", pod.Name, err)
+// createAnalysisPod creates pod. A pod for an id in r.inflight is never
+// replaced, including while this process copies results after sitespeed has
+// exited. A live pod owned by another process is left in place as well.
+func (r *Runner) createAnalysisPod(ctx context.Context, pods podAPI, pod *corev1.Pod) (*corev1.Pod, error) {
+	id := pod.Labels[labelID]
+	return ensurePodRecreated(ctx, pods, pod, func(*corev1.Pod) bool {
+		_, ok := r.inflight.Load(id)
+		return ok
+	})
+}
+
+// ensurePodRecreated creates pod. A previous pod of the same name is deleted
+// only when it is not a live analysis and keep does not claim it.
+//
+// The pod name is sitespeed-<id>. Deleting that pod while its sitespeed init
+// container is still running cancels the in-flight analysis: the owner then
+// fails with "pod was deleted unexpectedly", which the API returns as HTTP 500,
+// and the next retry deletes whatever pod replaced it. keep is additionally
+// true for a pod this process is still copying results out of, after sitespeed
+// itself has exited.
+//
+// Failed pods, terminating pods, and finished pods with no owner are still
+// replaced so a later request can start a new analysis. Create is retried when
+// the name is still reserved by a terminating object.
+func ensurePodRecreated(ctx context.Context, pods podAPI, pod *corev1.Pod, keep func(*corev1.Pod) bool) (*corev1.Pod, error) {
+	existing, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("failed to get pod %s: %w", pod.Name, err)
+	}
+	if err == nil && keepAnalysisPod(existing, keep) {
+		observability.Printf(ctx, "Leaving in-flight analysis pod %s in place", pod.Name)
+		return nil, runner.ErrAnalysisInProgress
+	}
+	if err == nil {
+		if delErr := pods.Delete(ctx, pod.Name, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
+			observability.Errorf(ctx, "Failed to delete existing pod %s: %v", pod.Name, delErr)
+		}
 	}
 
 	waitCtx, cancel := context.WithTimeout(ctx, podDeletionTimeout)
@@ -337,7 +381,43 @@ func ensurePodRecreated(ctx context.Context, pods podAPI, pod *corev1.Pod) (*cor
 		return nil, err
 	}
 
-	return createPodWithRetry(ctx, pods, pod)
+	return createPodWithRetry(ctx, pods, pod, keep)
+}
+
+// keepAnalysisPod reports whether pod must not be deleted. Owned pods are kept
+// even after sitespeed has exited. Other pods are kept while their sitespeed
+// container has not exited.
+func keepAnalysisPod(pod *corev1.Pod, keep func(*corev1.Pod) bool) bool {
+	if keep != nil && keep(pod) {
+		return true
+	}
+	return liveAnalysisPod(pod)
+}
+
+// liveAnalysisPod reports whether pod's sitespeed container is still running
+// or has not reported a terminal state yet. A nil pod, a terminating pod, a
+// failed pod, and a pod whose sitespeed init container has already exited are
+// not live: deleting those does not cancel a browser run that is still going.
+func liveAnalysisPod(pod *corev1.Pod) bool {
+	if pod == nil || pod.DeletionTimestamp != nil {
+		return false
+	}
+	switch pod.Status.Phase {
+	case corev1.PodFailed, corev1.PodSucceeded:
+		return false
+	}
+	for _, cs := range pod.Status.InitContainerStatuses {
+		if cs.Name != "sitespeed" {
+			continue
+		}
+		if cs.State.Terminated != nil {
+			return false
+		}
+		return true
+	}
+	// Just created, or the init container has not reported yet. Treat that as
+	// live so a concurrent request cannot delete a pod that has not started.
+	return true
 }
 
 // waitUntilPodDeleted polls until Get returns NotFound for podName, or ctx ends.
@@ -363,8 +443,10 @@ func waitUntilPodDeleted(ctx context.Context, pods podAPI, podName string) error
 }
 
 // createPodWithRetry creates a pod, retrying when the name is still held by a
-// terminating object (AlreadyExists / Conflict).
-func createPodWithRetry(ctx context.Context, pods podAPI, pod *corev1.Pod) (*corev1.Pod, error) {
+// terminating object (AlreadyExists / Conflict). A conflict with a pod that is
+// still running an analysis, or that keep claims, returns
+// runner.ErrAnalysisInProgress and does not delete that pod.
+func createPodWithRetry(ctx context.Context, pods podAPI, pod *corev1.Pod, keep func(*corev1.Pod) bool) (*corev1.Pod, error) {
 	var lastErr error
 	for attempt := 1; attempt <= podCreateMaxAttempts; attempt++ {
 		created, err := pods.Create(ctx, pod, metav1.CreateOptions{})
@@ -375,6 +457,16 @@ func createPodWithRetry(ctx context.Context, pods podAPI, pod *corev1.Pod) (*cor
 			return nil, err
 		}
 		lastErr = err
+
+		existing, getErr := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+		if getErr != nil && !apierrors.IsNotFound(getErr) {
+			return nil, fmt.Errorf("failed to get pod %s after create conflict: %w", pod.Name, getErr)
+		}
+		if getErr == nil && keepAnalysisPod(existing, keep) {
+			observability.Printf(ctx, "Leaving in-flight analysis pod %s in place", pod.Name)
+			return nil, runner.ErrAnalysisInProgress
+		}
+
 		observability.Errorf(ctx, "Create pod %s conflict (attempt %d/%d): %v", pod.Name, attempt, podCreateMaxAttempts, err)
 
 		if delErr := pods.Delete(ctx, pod.Name, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {

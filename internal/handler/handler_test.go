@@ -13,6 +13,7 @@ import (
 
 	"github.com/shyim/sitespeed-api/internal/handler"
 	"github.com/shyim/sitespeed-api/internal/models"
+	"github.com/shyim/sitespeed-api/internal/runner"
 	"github.com/shyim/sitespeed-api/internal/storage"
 	"github.com/shyim/sitespeed-api/internal/testhelper"
 	"github.com/stretchr/testify/assert"
@@ -190,6 +191,26 @@ func TestHandleAnalyzeInvalidBody(t *testing.T) {
 			assert.Equal(t, tc.wantStatus, resp.StatusCode)
 		})
 	}
+}
+
+func TestHandleAnalyzeAlreadyInProgress(t *testing.T) {
+	mock := &mockRunner{
+		runFunc: func(ctx context.Context, id string, req models.ApiAnalyzeRequest) (string, error) {
+			return "", runner.ErrAnalysisInProgress
+		},
+	}
+
+	srv, _ := setupTestServer(t, mock)
+
+	body := `{"urls": ["https://example.com"]}`
+	resp, err := http.Post(srv.URL+"/api/result/shopmon-prod-environment-1704", "application/json", strings.NewReader(body))
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+
+	require.Equal(t, http.StatusConflict, resp.StatusCode)
+	var result models.ErrorResponse
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+	assert.Equal(t, "An analysis for this id is already running", result.Error)
 }
 
 func TestHandleAnalyzeRunnerError(t *testing.T) {
