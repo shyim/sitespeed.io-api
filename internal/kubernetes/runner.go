@@ -391,13 +391,16 @@ func ensurePodRecreated(ctx context.Context, pods podAPI, pod *corev1.Pod, keep 
 		if delErr := pods.Delete(ctx, pod.Name, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
 			observability.Errorf(ctx, "Failed to delete existing pod %s: %v", pod.Name, delErr)
 		}
+		waitCtx, cancel := context.WithTimeout(ctx, podDeletionTimeout)
+		waitErr := waitUntilPodDeleted(waitCtx, pods, pod.Name)
+		cancel()
+		if waitErr != nil {
+			return nil, waitErr
+		}
 	}
-
-	waitCtx, cancel := context.WithTimeout(ctx, podDeletionTimeout)
-	defer cancel()
-	if err := waitUntilPodDeleted(waitCtx, pods, pod.Name); err != nil {
-		return nil, err
-	}
+	// Get already returned NotFound: do not wait for deletion. A concurrent
+	// create can place a live pod on that name while we wait, and the waiter
+	// then times out with HTTP 500 even though the analysis is running.
 
 	return createPodWithRetry(ctx, pods, pod, keep)
 }

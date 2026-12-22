@@ -619,6 +619,31 @@ func TestConcurrentEnsurePodRecreatedDoesNotDeleteLivePod(t *testing.T) {
 	}
 }
 
+func TestEnsurePodRecreatedDoesNotWaitWhenNameIsFree(t *testing.T) {
+	prevTimeout := podDeletionTimeout
+	podDeletionTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { podDeletionTimeout = prevTimeout })
+
+	pods := &stubPods{}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "sitespeed-shopmon-prod-environment-1704", Namespace: "default"}}
+
+	created, err := ensurePodRecreated(context.Background(), pods, pod, nil)
+	if err != nil {
+		t.Fatalf("ensurePodRecreated() = %v", err)
+	}
+	if created.Name != pod.Name {
+		t.Fatalf("got name %q", created.Name)
+	}
+
+	_, err = ensurePodRecreated(context.Background(), pods, pod, nil)
+	if !errors.Is(err, runner.ErrAnalysisInProgress) {
+		t.Fatalf("second ensurePodRecreated() = %v, want ErrAnalysisInProgress", err)
+	}
+	if pods.deleteCalls != 0 {
+		t.Fatalf("deleted live pod %d times", pods.deleteCalls)
+	}
+}
+
 func TestDescribePodWaitUnschedulable(t *testing.T) {
 	pod := &corev1.Pod{
 		Status: corev1.PodStatus{
