@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -209,6 +210,35 @@ func TestPodReady(t *testing.T) {
 			name:    "pod failed phase",
 			pod:     &corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodFailed}},
 			wantErr: true,
+		},
+		{
+			name: "results sidecar oom",
+			pod: &corev1.Pod{Status: corev1.PodStatus{
+				InitContainerStatuses: []corev1.ContainerStatus{initOK},
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name: "results",
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 137,
+						Reason:   "OOMKilled",
+					}},
+				}},
+			}},
+			wantErr:  true,
+			wantText: "results sidecar failed with exit code 137 (OOMKilled)",
+		},
+		{
+			name: "sitespeed image pull backoff",
+			pod: &corev1.Pod{Status: corev1.PodStatus{
+				InitContainerStatuses: []corev1.ContainerStatus{{
+					Name: "sitespeed",
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+						Reason:  "ImagePullBackOff",
+						Message: "Back-off pulling image",
+					}},
+				}},
+			}},
+			wantErr:  true,
+			wantText: "sitespeed init container waiting: ImagePullBackOff: Back-off pulling image",
 		},
 		{
 			name: "pod evicted for memory",
@@ -586,5 +616,26 @@ func TestConcurrentEnsurePodRecreatedDoesNotDeleteLivePod(t *testing.T) {
 	}
 	if pods.createCalls < 1 || pods.createCalls > n {
 		t.Fatalf("createCalls = %d, want between 1 and %d", pods.createCalls, n)
+	}
+}
+
+func TestDescribePodWaitUnschedulable(t *testing.T) {
+	pod := &corev1.Pod{
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{{
+				Type:    corev1.PodScheduled,
+				Status:  corev1.ConditionFalse,
+				Reason:  "Unschedulable",
+				Message: "0/2 nodes are available: 1 Insufficient memory, 1 node(s) didn't match Pod's node affinity/selector.",
+			}},
+		},
+	}
+	got := describePodWait(pod)
+	if !strings.Contains(got, "phase=Pending") {
+		t.Fatalf("describePodWait() = %q, want phase", got)
+	}
+	if !strings.Contains(got, "Insufficient memory") {
+		t.Fatalf("describePodWait() = %q, want scheduling message", got)
 	}
 }
