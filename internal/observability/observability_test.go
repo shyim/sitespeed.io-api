@@ -90,17 +90,40 @@ func TestFailSpanRecordsCauseAndLogTail(t *testing.T) {
 	}
 	ended := rec.ended[0]
 	assert.Equal(t, codes.Error, ended.Status().Code)
-	assert.Equal(t, "sitespeed init container failed with exit code 137 (OOMKilled)", ended.Status().Description)
+	assert.Equal(t, "sitespeed init container failed with exit code 137 (OOMKilled): chrome: out of memory", ended.Status().Description)
 	var gotLog string
 	for _, attr := range ended.Attributes() {
 		if attr.Key == "sitespeed.pod_log" {
 			gotLog = attr.Value.AsString()
 		}
 	}
-	assert.Equal(t, "ignored\nchrome: out of memory", gotLog)
+	assert.Equal(t, "chrome: out of memory", gotLog)
 
 	long := strings.Repeat("x", 3000) + "\nchrome: out of memory"
 	assert.Equal(t, "chrome: out of memory", LogTail(long, 100))
+}
+
+func TestExtractLogCausePrefersUrlLoadErrorOverLaterSuccess(t *testing.T) {
+	logs := strings.Join([]string{
+		"[2026-12-22 12:29:10] ERROR: Could not load URL https://www.stawag.de/ Error: Could not load https://www.stawag.de/ is the web page down?",
+		"UrlLoadError: Could not load https://www.stawag.de/ is the web page down?",
+		"[2026-12-22 12:29:14] INFO: Mark run as failure with message: Could not load https://www.stawag.de/ is the web page down? while testing https://www.stawag.de/ (iteration 1)",
+		"[2026-12-22 12:29:27] INFO: Testing url https://store.stawag.de/energie-komplettloesung iteration 1",
+		"[2026-12-22 12:29:52] INFO: https://store.stawag.de/energie-komplettloesung 87 requests, TTFB: 87ms",
+		"[2026-12-22 12:29:55] INFO: HTML stored in /sitespeed.io",
+	}, "\n")
+
+	cause := ExtractLogCause(logs)
+	assert.Contains(t, cause, "Mark run as failure with message:")
+	assert.Contains(t, cause, "https://www.stawag.de/")
+
+	enriched := EnrichCause("sitespeed init container failed with exit code 1 (Error)", logs)
+	assert.Contains(t, enriched, "exit code 1 (Error)")
+	assert.Contains(t, enriched, "https://www.stawag.de/")
+
+	excerpt := RelevantLogExcerpt(logs, 2048)
+	assert.Contains(t, excerpt, "Could not load URL https://www.stawag.de/")
+	assert.NotEqual(t, LogTail(logs, 80), excerpt)
 }
 
 type spanRecorder struct {

@@ -194,7 +194,14 @@ func (h *Handler) writeAnalyze(w http.ResponseWriter, r *http.Request, id string
 		}
 		observability.FailSpan(span, err, "")
 		observability.LogFailure(ctx, err)
-		renderError(w, "Failed to run sitespeed analysis", awsString(err.Error()), http.StatusInternalServerError)
+		cause, logs := observability.SplitFailure(err)
+		details := observability.EnrichCause(cause, logs)
+		if excerpt := observability.RelevantLogExcerpt(logs, 4096); excerpt != "" {
+			details += "\nLogs:\n" + excerpt
+		} else if logs != "" {
+			details += "\nLogs:\n" + logs
+		}
+		renderError(w, "Failed to run sitespeed analysis", awsString(details), http.StatusInternalServerError)
 		return
 	}
 	defer removeAllQuietly(resultDir)
@@ -210,7 +217,8 @@ func (h *Handler) writeAnalyze(w http.ResponseWriter, r *http.Request, id string
 			span.RecordError(err)
 		}
 		span.SetStatus(codes.Error, "web vital data not found")
-		renderError(w, "Web vital data not found", nil, http.StatusInternalServerError)
+		observability.Errorf(ctx, "Web vital data not found for %s: pages dir %s: %v", id, pagesDir, err)
+		renderError(w, "Web vital data not found", awsString(fmt.Sprintf("pages directory missing or empty: %s", pagesDir)), http.StatusInternalServerError)
 		return
 	}
 
@@ -224,7 +232,8 @@ func (h *Handler) writeAnalyze(w http.ResponseWriter, r *http.Request, id string
 	}
 	if firstPage == "" {
 		span.SetStatus(codes.Error, "web vital page directory missing")
-		renderError(w, "Web vital data not found", nil, http.StatusInternalServerError)
+		observability.Errorf(ctx, "Web vital page directory missing for %s in %s", id, pagesDir)
+		renderError(w, "Web vital data not found", awsString("no page directory in results"), http.StatusInternalServerError)
 		return
 	}
 
@@ -235,7 +244,8 @@ func (h *Handler) writeAnalyze(w http.ResponseWriter, r *http.Request, id string
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "web vital data missing")
-		renderError(w, "Web vital data not found", nil, http.StatusInternalServerError)
+		observability.Errorf(ctx, "Web vital data missing for %s: %v", id, err)
+		renderError(w, "Web vital data not found", awsString(err.Error()), http.StatusInternalServerError)
 		return
 	}
 	defer closeQuietly(browsertimeFile)

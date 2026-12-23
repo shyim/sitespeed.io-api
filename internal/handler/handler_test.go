@@ -230,6 +230,59 @@ func TestHandleAnalyzeRunnerError(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
 }
 
+func TestHandleAnalyzeSurfacesUrlLoadErrorFromLogs(t *testing.T) {
+	mock := &mockRunner{
+		runFunc: func(ctx context.Context, id string, req models.ApiAnalyzeRequest) (string, error) {
+			logs := strings.Join([]string{
+				"[2026-12-22 12:11:08] ERROR: Could not load URL https://web.lb.staging-2.veltins.standpunkt-hosting.de/ Error: Could not load https://web.lb.staging-2.veltins.standpunkt-hosting.de/ is the web page down?",
+				"UrlLoadError: Could not load https://web.lb.staging-2.veltins.standpunkt-hosting.de/ is the web page down?",
+				"[2026-12-22 12:11:13] INFO: Mark run as failure with message: Could not load https://web.lb.staging-2.veltins.standpunkt-hosting.de/ is the web page down? while testing https://web.lb.staging-2.veltins.standpunkt-hosting.de/ (iteration 1)",
+				"[2026-12-22 12:11:15] INFO: HTML stored in /sitespeed.io",
+			}, "\n")
+			return "", fmt.Errorf("sitespeed init container failed with exit code 1 (Error)\nLogs:\n%s", logs)
+		},
+	}
+
+	srv, _ := setupTestServer(t, mock)
+
+	body := `{"urls": ["https://web.lb.staging-2.veltins.standpunkt-hosting.de/"]}`
+	resp, err := http.Post(srv.URL+"/api/result/shopmon-prod-environment-1039", "application/json", strings.NewReader(body))
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+
+	require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	var result models.ErrorResponse
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+	assert.Equal(t, "Failed to run sitespeed analysis", result.Error)
+	require.NotNil(t, result.Details)
+	assert.Contains(t, *result.Details, "exit code 1 (Error)")
+	assert.Contains(t, *result.Details, "Could not load https://web.lb.staging-2.veltins.standpunkt-hosting.de/")
+}
+
+func TestHandleAnalyzeMissingBrowsertimeSummary(t *testing.T) {
+	mock := &mockRunner{
+		runFunc: func(ctx context.Context, id string, req models.ApiAnalyzeRequest) (string, error) {
+			dir := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "pages", "example_com"), 0755))
+			return dir, nil
+		},
+	}
+
+	srv, _ := setupTestServer(t, mock)
+
+	body := `{"urls": ["https://example.com"]}`
+	resp, err := http.Post(srv.URL+"/api/result/missing-vitals", "application/json", strings.NewReader(body))
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+
+	require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	var result models.ErrorResponse
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+	assert.Equal(t, "Web vital data not found", result.Error)
+	require.NotNil(t, result.Details)
+	assert.Contains(t, *result.Details, "browsertime.summary-total.json")
+}
+
 func TestHandleGetResultAndDelete(t *testing.T) {
 	mock := &mockRunner{
 		runFunc: func(ctx context.Context, id string, req models.ApiAnalyzeRequest) (string, error) {

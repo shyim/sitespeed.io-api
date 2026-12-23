@@ -318,7 +318,7 @@ func (r *Runner) getContainerLogs(ctx context.Context, containerID string) strin
 	logsResult, err := r.client.ContainerLogs(ctx, containerID, client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
-		Tail:       "50",
+		Tail:       "400",
 	})
 	if err != nil {
 		return fmt.Sprintf("(failed to get logs: %v)", err)

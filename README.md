@@ -51,6 +51,8 @@ Returns `200 OK` when the API process is up.
 
 A second request for an id whose analysis is already running does not cancel that run. The same URLs and headers wait for the in-flight analysis and receive its result. Different URLs or headers get **409 Conflict**, and the running analysis continues. A 409 is also returned when another API process already owns a live analysis pod for that id.
 
+When the analysis fails, the API returns **500** with `error` set to `Failed to run sitespeed analysis` and `details` containing the runner cause plus a sitespeed log excerpt. Target pages that Chrome cannot load show up there as `UrlLoadError` / `Could not load … is the web page down?`. A timeout while the pod is still Pending includes the scheduling reason, for example `Insufficient memory`.
+
 Response:
 
 ```json

@@ -246,6 +246,16 @@ func (r *Runner) RunAnalysis(ctx context.Context, id string, req models.ApiAnaly
 					Name:    "results",
 					Image:   "busybox:1.37",
 					Command: []string{"sh", "-c", "sleep infinity"},
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("16Mi"),
+							corev1.ResourceCPU:    resource.MustParse("10m"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("64Mi"),
+							corev1.ResourceCPU:    resource.MustParse("100m"),
+						},
+					},
 					VolumeMounts: []corev1.VolumeMount{
 						{
 							Name:      "results",
@@ -307,6 +317,13 @@ func (r *Runner) RunAnalysis(ctx context.Context, id string, req models.ApiAnaly
 	defer cancel()
 
 	if err := r.waitForInitContainer(timeoutCtx, podName); err != nil {
+		if timeoutCtx.Err() != nil {
+			if pod, getErr := podsClient.Get(context.WithoutCancel(ctx), podName, metav1.GetOptions{}); getErr == nil {
+				if diag := describePodWait(pod); diag != "" {
+					err = fmt.Errorf("%w: %s", err, diag)
+				}
+			}
+		}
 		logs := r.getPodLogs(ctx, podName)
 		observability.FailSpan(span, err, logs)
 		deletePod()
@@ -326,10 +343,11 @@ func (r *Runner) RunAnalysis(ctx context.Context, id string, req models.ApiAnaly
 	}
 
 	if err := r.copyFromPod(ctx, podName, "results", containerOutputDir, localResultDir); err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "failed to copy pod results")
+		logs := r.getPodLogs(ctx, podName)
+		cause := fmt.Errorf("failed to copy results from pod: %w", err)
+		observability.FailSpan(span, cause, logs)
 		deletePod()
-		return "", fmt.Errorf("failed to copy results from pod: %w", err)
+		return "", fmt.Errorf("%w%s%s", cause, observability.LogsMarker, logs)
 	}
 
 	deletePod()
@@ -373,13 +391,16 @@ func ensurePodRecreated(ctx context.Context, pods podAPI, pod *corev1.Pod, keep 
 		if delErr := pods.Delete(ctx, pod.Name, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
 			observability.Errorf(ctx, "Failed to delete existing pod %s: %v", pod.Name, delErr)
 		}
+		waitCtx, cancel := context.WithTimeout(ctx, podDeletionTimeout)
+		waitErr := waitUntilPodDeleted(waitCtx, pods, pod.Name)
+		cancel()
+		if waitErr != nil {
+			return nil, waitErr
+		}
 	}
-
-	waitCtx, cancel := context.WithTimeout(ctx, podDeletionTimeout)
-	defer cancel()
-	if err := waitUntilPodDeleted(waitCtx, pods, pod.Name); err != nil {
-		return nil, err
-	}
+	// Get already returned NotFound: do not wait for deletion. A concurrent
+	// create can place a live pod on that name while we wait, and the waiter
+	// then times out with HTTP 500 even though the analysis is running.
 
 	return createPodWithRetry(ctx, pods, pod, keep)
 }
@@ -491,8 +512,8 @@ func podReady(pod *corev1.Pod) (bool, error) {
 		if cs.Name != "sitespeed" {
 			continue
 		}
-		if term := cs.State.Terminated; term != nil && term.ExitCode != 0 {
-			return false, initContainerFailure(term)
+		if err := containerStateFailure("sitespeed init container", cs); err != nil {
+			return false, err
 		}
 	}
 
@@ -501,11 +522,107 @@ func podReady(pod *corev1.Pod) (bool, error) {
 	}
 
 	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.Name == "results" && cs.Ready {
+		if cs.Name != "results" {
+			continue
+		}
+		if err := containerStateFailure("results sidecar", cs); err != nil {
+			return false, err
+		}
+		if cs.Ready {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+func containerStateFailure(label string, cs corev1.ContainerStatus) error {
+	if term := cs.State.Terminated; term != nil && term.ExitCode != 0 {
+		if label == "sitespeed init container" {
+			return initContainerFailure(term)
+		}
+		return terminatedFailure(label, term)
+	}
+	if wait := cs.State.Waiting; wait != nil && fatalWaitingReason(wait.Reason) {
+		msg := fmt.Sprintf("%s waiting: %s", label, wait.Reason)
+		if detail := oneLine(wait.Message, 300); detail != "" {
+			msg += ": " + detail
+		}
+		return errors.New(msg)
+	}
+	return nil
+}
+
+func fatalWaitingReason(reason string) bool {
+	switch reason {
+	case "ImagePullBackOff", "ErrImagePull", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError", "CrashLoopBackOff":
+		return true
+	default:
+		return false
+	}
+}
+
+func terminatedFailure(label string, term *corev1.ContainerStateTerminated) error {
+	msg := fmt.Sprintf("%s failed with exit code %d", label, term.ExitCode)
+	if reason := strings.TrimSpace(term.Reason); reason != "" {
+		msg += " (" + reason + ")"
+	}
+	if detail := oneLine(term.Message, 300); detail != "" {
+		msg += ": " + detail
+	}
+	return errors.New(msg)
+}
+
+// describePodWait summarises why a pod is not ready yet. Timeout errors use
+// this so a Pending pod reports FailedScheduling / Insufficient memory instead
+// of a bare deadline.
+func describePodWait(pod *corev1.Pod) string {
+	if pod == nil {
+		return ""
+	}
+	parts := []string{"phase=" + string(pod.Status.Phase)}
+	if pod.Spec.NodeName != "" {
+		parts = append(parts, "node="+pod.Spec.NodeName)
+	}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse {
+			msg := strings.TrimSpace(cond.Reason)
+			if detail := oneLine(cond.Message, 300); detail != "" {
+				if msg != "" {
+					msg += ": "
+				}
+				msg += detail
+			}
+			if msg != "" {
+				parts = append(parts, "unschedulable: "+msg)
+			}
+		}
+	}
+	for _, cs := range pod.Status.InitContainerStatuses {
+		if cs.Name != "sitespeed" {
+			continue
+		}
+		if wait := cs.State.Waiting; wait != nil && wait.Reason != "" {
+			parts = append(parts, "sitespeed waiting: "+wait.Reason)
+		}
+		if term := cs.State.Terminated; term != nil {
+			parts = append(parts, fmt.Sprintf("sitespeed exited %d", term.ExitCode))
+		}
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name != "results" {
+			continue
+		}
+		if wait := cs.State.Waiting; wait != nil && wait.Reason != "" {
+			parts = append(parts, "results sidecar waiting: "+wait.Reason)
+		}
+		if term := cs.State.Terminated; term != nil {
+			parts = append(parts, fmt.Sprintf("results sidecar exited %d", term.ExitCode))
+		}
+	}
+	if reason := strings.TrimSpace(pod.Status.Reason); reason != "" {
+		parts = append(parts, "reason="+reason)
+	}
+	return strings.Join(parts, "; ")
 }
 
 func initContainerFailure(term *corev1.ContainerStateTerminated) error {
@@ -705,7 +822,10 @@ func (r *Runner) getPodLogs(ctx context.Context, podName string) string {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 
-	tailLines := int64(50)
+	// Multi-URL runs emit dozens of lines per page. A 50-line tail keeps the
+	// last successful URL and drops an earlier UrlLoadError, which is what
+	// production 4- and 5-URL failures looked like in APM.
+	tailLines := int64(400)
 	req := r.clientset.CoreV1().Pods(r.namespace).GetLogs(podName, &corev1.PodLogOptions{
 		Container: "sitespeed",
 		TailLines: &tailLines,
